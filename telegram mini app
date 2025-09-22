@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ইনকাম অ্যাপ</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, query, where, addDoc, getDocs, runTransaction, arrayUnion, arrayRemove } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        setLogLevel('debug');
+
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : '';
+        let app, db, auth;
+        let userId = null;
+        let isAuthReady = false;
+        let hasInitialized = false;
+        
+        let modalActive = false;
+        let showWithdrawalScreen = false;
+        let showAddWalletModal = false;
+
+        let userData = {
+            balance: 0,
+            referralCount: 0,
+            referralBalance: 0,
+            wallets: [],
+            hasClaimedSignupBonus: false,
+            adsViewedToday: 0,
+            lastAdViewDate: ''
+        };
+
+        let withdrawalRequestInProgress = false;
+        const MAX_DAILY_ADS = 12;
+        const REFERRAL_BONUS_AMOUNT = 5;
+        
+        try {
+            if (Object.keys(firebaseConfig).length > 0) {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        isAuthReady = true;
+                        if (!hasInitialized) {
+                            initialize();
+                            hasInitialized = true;
+                        }
+                    } else {
+                        if (initialAuthToken) {
+                            try {
+                                await signInWithCustomToken(auth, initialAuthToken);
+                            } catch (error) {
+                                await signInAnonymously(auth);
+                            }
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    }
+                });
+            } else {
+                console.error("Firebase config is not available. The app will not function correctly.");
+            }
+        } catch (error) {
+            console.error("Firebase initialization failed:", error);
+        }
+
+        async function initialize() {
+            if (!db || !userId) {
+                console.warn('DB or User ID not available yet. Initialization failed.');
+                return;
+            }
+
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            
+            onSnapshot(userDocRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    userData = docSnap.data();
+                    if (typeof userData.referralBalance === 'undefined') {
+                        userData.referralBalance = 0;
+                    }
+                    renderUI();
+                } else {
+                    checkReferralAndCreateUser();
+                }
+            });
+        }
+        
+        async function checkReferralAndCreateUser() {
+            const params = new URLSearchParams(window.location.search);
+            const startParam = params.get('startapp');
+            let referredBy = null;
+
+            if (startParam && startParam.startsWith('ref_')) {
+                referredBy = startParam.substring(4);
+            }
+
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            const newUserDoc = {
+                balance: 0,
+                referralCount: 0,
+                referralBalance: 0,
+                wallets: [],
+                hasClaimedSignupBonus: false,
+                referredBy: referredBy || null,
+                createdAt: new Date().toISOString(),
+                adsViewedToday: 0,
+                lastAdViewDate: ''
+            };
+
+            await setDoc(userDocRef, newUserDoc);
+            userData = newUserDoc;
+            
+            if (referredBy) {
+                const referrerDocRef = doc(db, `artifacts/${appId}/public/data/users`, referredBy);
+                try {
+                    await runTransaction(db, async (transaction) => {
+                        const referrerDoc = await transaction.get(referrerDocRef);
+                        if (referrerDoc.exists()) {
+                            const newReferralCount = (referrerDoc.data().referralCount || 0) + 1;
+                            const newReferralBalance = (referrerDoc.data().referralBalance || 0) + REFERRAL_BONUS_AMOUNT;
+                            transaction.update(referrerDocRef, {
+                                referralBalance: newReferralBalance,
+                                referralCount: newReferralCount
+                            });
+                        }
+                    });
+                } catch (e) {
+                    console.error('Referral transaction failed:', e);
+                }
+            }
+            renderUI();
+        }
+
+        const Screens = {
+            DASHBOARD: 'dashboard',
+            WALLET: 'wallet',
+            REFERRAL: 'referral'
+        };
+        let currentScreen = Screens.DASHBOARD;
+
+        function renderUI() {
+            const mainContent = document.getElementById('main-content');
+            mainContent.innerHTML = '';
+            
+            const userIdContainer = document.getElementById('user-id-container');
+            if (userIdContainer) {
+                userIdContainer.innerHTML = `<span class="text-sm font-semibold">ইউজার আইডি:</span> <span class="text-xs font-mono break-all">${userId}</span>`;
+            }
+
+            switch (currentScreen) {
+                case Screens.DASHBOARD:
+                    renderDashboard(mainContent);
+                    break;
+                case Screens.WALLET:
+                    if (showWithdrawalScreen) {
+                        renderWithdrawalScreen(mainContent);
+                    } else if (showAddWalletModal) {
+                        renderAddWalletModal(mainContent);
+                    } else {
+                        renderWallet(mainContent);
+                    }
+                    break;
+                case Screens.REFERRAL:
+                    renderReferral(mainContent);
+                    break;
+                default:
+                    renderDashboard(mainContent);
+                    break;
+            }
+        }
+        
+        function formatBalance(balance) {
+            return parseFloat(balance).toFixed(2);
+        }
+
+        function renderDashboard(container) {
+            const today = new Date().toISOString().substring(0, 10);
+            const adsViewedToday = userData.lastAdViewDate === today ? (userData.adsViewedToday || 0) : 0;
+            const adsRemaining = MAX_DAILY_ADS - adsViewedToday;
+            const isAdLimitReached = adsRemaining <= 0;
+            const formattedBalance = formatBalance(userData.balance || 0);
+            const formattedReferralBalance = formatBalance(userData.referralBalance || 0);
+
+            let content = `
+                <div class="space-y-6">
+                    <div class="flex justify-between items-start gap-4">
+                        <div class="bg-gray-800 w-full text-white p-6 rounded-2xl shadow-lg relative">
+                            <h2 class="text-lg font-bold mb-1">Main Balance</h2>
+                            <div class="flex items-center justify-between">
+                                <span class="text-3xl font-extrabold">${formattedBalance}</span>
+                                <span class="text-xl font-semibold">BDT</span>
+                            </div>
+                        </div>
+                        
+                        <!-- রেফারেল ওয়ালেট কার্ড -->
+                        <div class="bg-gray-800 w-full text-white p-6 rounded-2xl shadow-lg relative">
+                            <h2 class="text-lg font-bold mb-1">Referral Wallet</h2>
+                            <div class="flex items-center justify-between">
+                                <span class="text-3xl font-extrabold">${formattedReferralBalance}</span>
+                                <span class="text-xl font-semibold">BDT</span>
+                            </div>
+                            <button onclick="transferReferralBalance()" class="absolute top-2 right-2 flex items-center bg-gray-700 hover:bg-gray-600 text-white font-bold py-1 px-2 rounded-lg text-xs transform transition duration-200 hover:scale-105 ${formattedReferralBalance <= 0 ? 'opacity-50 cursor-not-allowed' : ''}" ${formattedReferralBalance <= 0 ? 'disabled' : ''}>
+                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+                                </svg>
+                                ট্রান্সফার
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <div class="p-6 rounded-2xl">
+                        <h3 class="text-xl font-bold mb-4 text-gray-800 dark:text-gray-200">Daily Task</h3>
+                        <div class="flex flex-col sm:flex-row gap-4">
+                            ${!userData.hasClaimedSignupBonus ? `
+                                <div class="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-lg border border-gray-200 dark:border-gray-700 w-full sm:w-1/2">
+                                    <h4 class="font-bold text-lg mb-1 text-gray-800 dark:text-gray-200">স্বাগতম বোনাস: ৫০ BDT</h4>
+                                    <p class="text-sm text-gray-600 dark:text-gray-400 mb-2">এই কাজটি সম্পন্ন করে আপনার প্রথম ৫০ BDT বোনাস নিন।</p>
+                                    <button onclick="claimSignupBonus()" class="w-full bg-yellow-500 text-white font-bold py-3 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-yellow-600">
+                                        সাবস্ক্রাইব করে বোনাস নিন
+                                    </button>
+                                </div>
+                            ` : ''}
+
+                            <div class="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-lg border border-gray-200 dark:border-gray-700 w-full sm:w-1/2">
+                                <h4 class="font-bold text-lg mb-1 text-gray-800 dark:text-gray-200">View Ads</h4>
+                                <p class="text-sm text-gray-600 dark:text-gray-400 mb-2">প্রতিটি বিজ্ঞাপনের জন্য আপনি ৫ BDT করে পাবেন।</p>
+                                <p class="text-sm text-center mt-2 ${isAdLimitReached ? 'text-red-500' : 'text-green-600 dark:text-green-400'}">Ads remaining today: ${adsRemaining}</p>
+                                <button onclick="viewAd()" class="w-full bg-green-500 text-white font-bold py-3 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-green-600 ${isAdLimitReached ? 'opacity-50 cursor-not-allowed' : ''}" ${isAdLimitReached ? 'disabled' : ''}>
+                                    View Ads
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            container.innerHTML = content;
+        }
+
+        function renderWallet(container) {
+            const formattedBalance = formatBalance(userData.balance || 0);
+            const walletListHtml = userData.wallets && userData.wallets.length > 0 ?
+                userData.wallets.map(wallet => `
+                    <div class="bg-gray-100 dark:bg-gray-700 p-4 rounded-xl shadow flex items-center justify-between">
+                        <div>
+                            <p class="text-lg font-bold text-gray-800 dark:text-gray-200">${wallet.type}</p>
+                            <p class="text-sm text-gray-600 dark:text-gray-400">${wallet.number}</p>
+                        </div>
+                        <button onclick="deleteWallet('${wallet.type}', '${wallet.number}')" class="p-2 text-red-500 hover:bg-red-100 rounded-full transition-colors duration-200">
+                             <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                 <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.095 21H7.905a2 2 0 01-1.93-1.858L5 7m5 4v6m4-6v6m1-9H8m8 0a2 2 0 00-2-2H9.5a2 2 0 00-2 2H16z" />
+                             </svg>
+                        </button>
+                    </div>
+                `).join('')
+                : '<p class="text-center text-gray-600 dark:text-gray-400">কোনো ওয়ালেট নম্বর যোগ করা নেই।</p>';
+
+            let content = `
+                <div class="space-y-6">
+                    <div class="bg-indigo-600 text-white p-6 rounded-2xl shadow-lg relative">
+                        <h2 class="text-2xl font-bold mb-1">Current Balance</h2>
+                        <div class="flex items-center justify-between">
+                            <span class="text-5xl font-extrabold">${formattedBalance}</span>
+                            <span class="text-2xl font-semibold">BDT</span>
+                        </div>
+                        <button onclick="openWithdrawalScreen()" class="absolute top-2 right-2 flex items-center bg-indigo-500 hover:bg-indigo-400 text-white font-bold py-2 px-2 rounded-lg text-xs transform transition duration-200 hover:scale-105">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17 9v6m-3-3l-3 3M17 9l-3-3m-3 3V9" />
+                                <path d="M12 21a9 9 0 100-18 9 9 0 000 18z" />
+                            </svg>
+                        </button>
+                    </div>
+
+                    <div class="p-6 rounded-2xl bg-white dark:bg-gray-800 shadow-xl">
+                        <div class="flex items-center justify-between mb-4">
+                            <h3 class="text-xl font-bold text-gray-800 dark:text-gray-200">Saved Wallets</h3>
+                            <button onclick="openAddWalletModal()" class="bg-green-500 text-white font-bold py-2 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-green-600">
+                                Add
+                            </button>
+                        </div>
+                        <div class="space-y-4">
+                            ${walletListHtml}
+                        </div>
+                    </div>
+                </div>
+            `;
+            container.innerHTML = content;
+        }
+
+        function renderAddWalletModal(container) {
+             const content = `
+                <div class="relative bg-black text-white p-6 rounded-2xl shadow-xl w-full">
+                    <button onclick="goBackToWallet()" class="absolute top-4 left-4 p-2 rounded-full text-gray-400 hover:bg-gray-800 transition duration-200">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
+                        </svg>
+                    </button>
+                    <div class="pt-10 space-y-6">
+                        <div class="flex items-center justify-between">
+                            <h3 class="text-xl font-bold">Wallet Card</h3>
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8 text-white" viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M18.84 5.16L12 1.334 5.16 5.16 1.334 12 5.16 18.84 12 22.666 18.84 18.84 22.666 12zM12 2.766L19.234 6.74l-7.234 4.168-7.234-4.168zM12 21.234l-7.234-4.168L12 12.898l7.234 4.168z"/>
+                            </svg>
+                        </div>
+                        
+                        <div class="flex flex-col space-y-4">
+                            <div>
+                                <label for="wallet-type-select" class="text-sm font-semibold mb-2 block">Wallet Type</label>
+                                <select id="wallet-type-select" class="w-full p-3 rounded-lg border border-gray-700 focus:outline-none focus:ring-2 focus:ring-gray-500 transition duration-200 bg-gray-900 text-white">
+                                    <option value="Bkash">বিকাশ</option>
+                                    <option value="Nagad">নগদ</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label for="wallet-number-input" class="text-sm font-semibold mb-2 block">Wallet Number</label>
+                                <div class="flex items-center rounded-lg border border-gray-700 overflow-hidden focus-within:ring-2 focus-within:ring-gray-500 transition-all duration-300">
+                                    <span class="bg-gray-800 text-gray-400 px-3 py-2.5 font-semibold">+88</span>
+                                    <input id="wallet-number-input" type="tel" maxlength="11" placeholder="১১-ডিজিটের নম্বর" class="flex-1 p-2 focus:outline-none bg-gray-900 text-white">
+                                </div>
+                            </div>
+                        </div>
+                        
+                        <!-- Message area for displaying validation errors -->
+                        <div id="validationMessage" class="mt-2 text-center text-red-400 text-sm"></div>
+
+                        <button onclick="addWalletAddress()" class="w-full mt-6 bg-green-500 text-white font-bold py-4 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-green-600">
+                            যোগ করুন
+                        </button>
+                    </div>
+                </div>
+             `;
+             container.innerHTML = content;
+             document.getElementById('validationMessage').textContent = '';
+        }
+
+        function renderWithdrawalScreen(container) {
+            const hasWallets = userData.wallets && userData.wallets.length > 0;
+            const formattedBalance = formatBalance(userData.balance || 0);
+
+            let content = `
+                <div class="relative bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-xl">
+                    <button onclick="goBackToWallet()" class="absolute top-4 left-4 p-2 rounded-full text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700 transition duration-200">
+                        <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18" />
+                        </svg>
+                    </button>
+                    <div class="pt-10 space-y-6">
+                        <div class="text-center">
+                            <h3 class="text-2xl font-bold text-gray-800 dark:text-gray-200">টাকা উত্তোলন</h3>
+                            <p class="text-sm text-green-600 dark:text-green-400 mt-2">২৪ ঘণ্টার মধ্যে পেমেন্ট করা হবে।</p>
+                        </div>
+                        
+                        <div class="bg-gray-800 text-white p-6 rounded-2xl shadow-lg">
+                            <h2 class="text-2xl font-bold mb-1">বর্তমান ব্যালেন্স</h2>
+                            <div class="flex items-center justify-between">
+                                <span class="text-5xl font-extrabold">${formattedBalance}</span>
+                                <span class="text-2xl font-semibold">BDT</span>
+                            </div>
+                        </div>
+
+                        ${hasWallets ? `
+                            <div class="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-xl">
+                                <h3 class="text-xl font-bold mb-4 text-gray-800 dark:text-gray-200">উত্তোলনের বিবরণ</h3>
+                                <p class="text-sm text-gray-600 dark:text-gray-400 mb-6">উত্তোলনের সীমা: ৳৫০০ থেকে ৳১৫০০। ৳৫০০ তে ৳১০ সার্ভিস চার্জ প্রযোজ্য।</p>
+                                
+                                <div class="flex flex-col space-y-4">
+                                    <div>
+                                        <label for="withdraw-amount-input" class="text-sm font-semibold mb-2 block text-gray-700 dark:text-gray-300">টাকার পরিমাণ</label>
+                                        <input id="withdraw-amount-input" type="number" min="500" max="1500" placeholder="৫০০ থেকে ১৫০০" class="w-full p-4 rounded-xl border border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition duration-200 bg-gray-100 dark:bg-gray-700 text-gray-800 dark:text-gray-200">
+                                    </div>
+                                    
+                                    <div>
+                                        <label for="wallet-select" class="text-sm font-semibold mb-2 block text-gray-700 dark:text-gray-300">ওয়ালেট নির্বাচন করুন</label>
+                                        <select id="wallet-select" class="w-full p-4 rounded-xl border border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition duration-200 bg-gray-100 dark:bg-gray-700 text-gray-800 dark:text-gray-200">
+                                            ${userData.wallets.map(wallet => `<option value="${wallet.number}">${wallet.type} - ${wallet.number}</option>`).join('')}
+                                        </select>
+                                    </div>
+                                </div>
+                                <button onclick="requestWithdrawal()" class="w-full mt-6 bg-green-500 text-white font-bold py-4 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-green-600">
+                                    উত্তোলন করুন
+                                </button>
+                            </div>
+                        ` : `
+                            <div class="text-center p-6 rounded-xl bg-red-100 dark:bg-red-900 border border-red-200 dark:border-red-700 text-red-700 dark:text-red-300">
+                                <p class="font-semibold text-lg mb-2">দয়া করে প্রথমে একটি ওয়ালেট নম্বর যোগ করুন।</p>
+                                <p class="text-sm">টাকা উত্তোলনের জন্য একটি ওয়ালেট নম্বর থাকা আবশ্যক।</p>
+                            </div>
+                            <div class="flex justify-center">
+                                <button onclick="openAddWalletModal()" class="bg-green-500 text-white font-bold py-3 px-6 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-green-600">
+                                    ওয়ালেট যোগ করুন
+                                </button>
+                            </div>
+                        `}
+                    </div>
+                </div>
+            `;
+            container.innerHTML = content;
+        }
+
+        function renderReferral(container) {
+            const referralLink = `https://t.me/${window.Telegram?.WebApp?.initDataUnsafe?.chat?.username || 'your_bot_name'}/${window.Telegram?.WebApp?.platform || 'your_app_name'}?startapp=ref_${userId}`;
+            const formattedReferralBalance = formatBalance(userData.referralBalance || 0);
+            
+            let content = `
+                <div class="space-y-6">
+                    <div class="bg-indigo-600 text-white p-6 rounded-2xl shadow-lg">
+                        <h2 class="text-2xl font-bold mb-1">মোট রেফারেল</h2>
+                        <div class="flex items-center justify-between">
+                            <span class="text-5xl font-extrabold">${userData.referralCount || 0}</span>
+                            <span class="text-2xl font-semibold">জন</span>
+                        </div>
+                    </div>
+
+                    <div class="bg-gray-100 p-6 rounded-2xl shadow-lg border border-gray-200 dark:bg-gray-800 dark:border-gray-700">
+                        <h3 class="text-xl font-bold mb-4 text-gray-800 dark:text-gray-200">রেফারেল ওয়ালেট</h3>
+                        <p class="text-sm text-gray-600 dark:text-gray-400 mb-2">আপনার রেফারেলের মাধ্যমে অর্জিত টাকা এখানে জমা হবে।</p>
+                        <div class="flex justify-between items-center bg-gray-200 dark:bg-gray-700 p-4 rounded-xl mb-4">
+                            <span class="text-3xl font-extrabold text-gray-800 dark:text-gray-200">${formattedReferralBalance}</span>
+                            <span class="text-xl font-semibold text-gray-600 dark:text-gray-400">BDT</span>
+                        </div>
+                        <button onclick="transferReferralBalance()" class="w-full bg-blue-500 text-white font-bold py-3 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-blue-600 ${formattedReferralBalance <= 0 ? 'opacity-50 cursor-not-allowed' : ''}" ${formattedReferralBalance <= 0 ? 'disabled' : ''}>
+                            মূল ব্যালেন্সে ট্রান্সফার করুন
+                        </button>
+                    </div>
+
+                    <div class="bg-gray-100 p-6 rounded-2xl shadow-lg border border-gray-200 dark:bg-gray-800 dark:border-gray-700">
+                        <h3 class="text-xl font-bold mb-4 text-gray-800 dark:text-gray-200">আপনার রেফারেল লিংক</h3>
+                        <p class="text-sm text-gray-600 dark:text-gray-400 mb-2">প্রতি রেফারেলের জন্য আপনি ${REFERRAL_BONাস_AMOUNT} BDT করে পাবেন।</p>
+                        <div class="flex items-center bg-gray-100 p-3 rounded-xl border border-gray-300 dark:border-gray-600 overflow-hidden">
+                            <input id="referral-link-input" type="text" readonly value="${referralLink}" class="flex-grow bg-transparent text-sm overflow-hidden whitespace-nowrap overflow-ellipsis focus:outline-none text-gray-800 dark:text-gray-200">
+                            <button onclick="copyToClipboard('referral-link-input')" class="bg-blue-500 text-white font-bold py-2 px-4 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-blue-600 ml-2">
+                                কপি করুন
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `;
+            container.innerHTML = content;
+        }
+
+        function changeScreen(screen) {
+            currentScreen = screen;
+            showWithdrawalScreen = false;
+            showAddWalletModal = false;
+            renderUI();
+        }
+
+        function openAddWalletModal() {
+            showAddWalletModal = true;
+            renderUI();
+        }
+        
+        function openWithdrawalScreen() {
+            showWithdrawalScreen = true;
+            renderUI();
+        }
+        
+        function goBackToWallet() {
+            showWithdrawalScreen = false;
+            showAddWalletModal = false;
+            renderUI();
+        }
+
+        async function claimSignupBonus() {
+            if (!isAuthReady || userData.hasClaimedSignupBonus || !db) return;
+            showModal('অভিনন্দন!', 'আপনার ৫০ BDT বোনাস সফলভাবে যোগ করা হয়েছে। আমাদের পেজে সাবস্ক্রাইব করার জন্য ধন্যবাদ!');
+
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            try {
+                await updateDoc(userDocRef, {
+                    balance: (userData.balance || 0) + 50,
+                    hasClaimedSignupBonus: true
+                });
+            } catch (e) {
+                console.error("Error updating document:", e);
+                showModal('ত্রুটি', 'বোনাস যোগ করতে ব্যর্থ। আবার চেষ্টা করুন।');
+            }
+        }
+
+        async function viewAd() {
+            if (!isAuthReady || !db) return;
+            
+            const today = new Date().toISOString().substring(0, 10);
+            
+            if (userData.lastAdViewDate !== today) {
+                userData.adsViewedToday = 0;
+            }
+
+            if ((userData.adsViewedToday || 0) >= MAX_DAILY_ADS) {
+                showModal('Ad Limit Reached', 'আজকের জন্য আপনার বিজ্ঞাপনের সীমা শেষ হয়েছে। আগামীকাল আবার চেষ্টা করুন।');
+                return;
+            }
+
+            showModal('বিজ্ঞাপন চলছে...', 'দয়া করে অপেক্ষা করুন, বিজ্ঞাপনটি লোড হচ্ছে...', true);
+
+            setTimeout(async () => {
+                const adReward = 5;
+                const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+                try {
+                    await updateDoc(userDocRef, {
+                        balance: (userData.balance || 0) + adReward,
+                        adsViewedToday: (userData.adsViewedToday || 0) + 1,
+                        lastAdViewDate: today
+                    });
+                    hideModal();
+                    showModal('বিজ্ঞাপন দেখা শেষ!', `আপনি সফলভাবে ${adReward} BDT ইনকাম করেছেন।`);
+                } catch (e) {
+                    hideModal();
+                    console.error("Error updating balance:", e);
+                    showModal('ত্রুটি', 'টাকা যোগ করতে ব্যর্থ। আবার চেষ্টা করুন।');
+                }
+            }, 3000);
+        }
+        
+        async function addWalletAddress() {
+            if (!isAuthReady || !db) return;
+            const validationMessage = document.getElementById('validationMessage');
+            const walletType = document.getElementById('wallet-type-select').value;
+            const walletInput = document.getElementById('wallet-number-input');
+            const walletNumber = walletInput.value.trim();
+
+            if (walletNumber.length !== 11) {
+                validationMessage.textContent = 'ওয়ালেট নম্বর অবশ্যই ১১-ডিজিটের হতে হবে।';
+                walletInput.focus();
+                return;
+            }
+            
+            if (!/^\d+$/.test(walletNumber)) {
+                validationMessage.textContent = 'অনুগ্রহ করে শুধুমাত্র সংখ্যা লিখুন।';
+                walletInput.focus();
+                return;
+            }
+
+            const isDuplicate = userData.wallets.some(w => w.number === "+88" + walletNumber);
+            if (isDuplicate) {
+                validationMessage.textContent = 'এই নম্বরটি ইতিমধ্যেই যোগ করা আছে।';
+                walletInput.focus();
+                return;
+            }
+
+            validationMessage.textContent = '';
+            
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            try {
+                await updateDoc(userDocRef, {
+                    wallets: arrayUnion({ type: walletType, number: "+88" + walletNumber })
+                });
+                changeScreen('wallet');
+                showModal('সফল!', 'আপনার ওয়ালেট ঠিকানা সফলভাবে সংরক্ষণ করা হয়েছে।');
+            } catch (e) {
+                console.error("Error saving wallet address:", e);
+                changeScreen('wallet');
+                showModal('ত্রুটি', 'ওয়ালেট ঠিকানা সংরক্ষণ করতে ব্যর্থ।');
+            }
+        }
+        
+        async function deleteWallet(type, number) {
+            if (!isAuthReady || !db) return;
+            
+            const walletToDelete = { type, number };
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            
+            try {
+                await updateDoc(userDocRef, {
+                    wallets: arrayRemove(walletToDelete)
+                });
+                showModal('সফল!', 'ওয়ালেট নম্বর সফলভাবে মুছে ফেলা হয়েছে।');
+            } catch (e) {
+                console.error("Error deleting wallet address:", e);
+                showModal('ত্রুটি', 'ওয়ালেট নম্বর মুছে ফেলতে ব্যর্থ।');
+            }
+        }
+
+        async function requestWithdrawal() {
+            if (!isAuthReady || !db || withdrawalRequestInProgress) return;
+            
+            const amountInput = document.getElementById('withdraw-amount-input');
+            const walletSelect = document.getElementById('wallet-select');
+            
+            const amount = parseFloat(amountInput.value);
+            const selectedWallet = walletSelect.value;
+            
+            if (!selectedWallet) {
+                showModal('সতর্কতা', 'টাকা উত্তোলনের জন্য একটি ওয়ালেট নম্বর নির্বাচন করুন।');
+                return;
+            }
+
+            if (isNaN(amount) || amount < 500 || amount > 1500) {
+                showModal('সতর্কতা', 'উত্তোলনের পরিমাণ ৫০০ থেকে ১৫০০ BDT এর মধ্যে হতে হবে।');
+                return;
+            }
+
+            let withdrawalAmount = amount;
+            let withdrawalFee = 0;
+            
+            if (amount === 500) {
+                withdrawalFee = 10;
+                withdrawalAmount = amount + withdrawalFee;
+            }
+            
+            if (withdrawalAmount > userData.balance) {
+                showModal('সতর্কতা', 'আপনার অ্যাকাউন্টে পর্যাপ্ত ব্যালেন্স নেই।');
+                return;
+            }
+            
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            try {
+                withdrawalRequestInProgress = true;
+                await runTransaction(db, async (transaction) => {
+                    const userDoc = await transaction.get(userDocRef);
+                    if (!userDoc.exists()) {
+                        throw "User document does not exist!";
+                    }
+
+                    const currentBalance = userDoc.data().balance || 0;
+                    if (currentBalance < withdrawalAmount) {
+                        throw "Insufficient balance!";
+                    }
+
+                    transaction.update(userDocRef, {
+                        balance: currentBalance - withdrawalAmount
+                    });
+                    
+                    const withdrawalRef = collection(db, `artifacts/${appId}/public/data/withdrawalRequests`);
+                    await addDoc(withdrawalRef, {
+                        userId: userId,
+                        amount: amount,
+                        walletAddress: selectedWallet,
+                        timestamp: new Date().toISOString(),
+                        status: 'pending',
+                        fee: withdrawalFee
+                    });
+                });
+                showModal('অনুরোধ সফল!', `আপনার ${amount} BDT উত্তোলনের অনুরোধ সফলভাবে পাঠানো হয়েছে।`);
+            } catch (e) {
+                console.error("Withdrawal transaction failed:", e);
+                showModal('ত্রুটি', 'টাকা উত্তোলন করতে ব্যর্থ।');
+            } finally {
+                withdrawalRequestInProgress = false;
+            }
+        }
+
+        async function transferReferralBalance() {
+            if (!isAuthReady || !db) return;
+
+            const userDocRef = doc(db, `artifacts/${appId}/public/data/users`, userId);
+            
+            try {
+                await runTransaction(db, async (transaction) => {
+                    const userDoc = await transaction.get(userDocRef);
+                    if (!userDoc.exists()) {
+                        throw "User document does not exist!";
+                    }
+                    
+                    const currentBalance = userDoc.data().balance || 0;
+                    const currentReferralBalance = userDoc.data().referralBalance || 0;
+                    
+                    if (currentReferralBalance <= 0) {
+                        // Throw an error to abort the transaction if the balance is zero or less.
+                        throw "আপনার রেফারেল ওয়ালেটে কোনো টাকা নেই।";
+                    }
+
+                    transaction.update(userDocRef, {
+                        balance: currentBalance + currentReferralBalance,
+                        referralBalance: 0
+                    });
+                });
+                showModal('ট্রান্সফার সফল!', `আপনার রেফারেল ওয়ালেটের টাকা সফলভাবে মূল ব্যালেন্সে ট্রান্সফার করা হয়েছে।`);
+            } catch (e) {
+                console.error("Transfer failed:", e);
+                showModal('ত্রুটি', e.message || 'ট্রান্সফার করতে ব্যর্থ। আবার চেষ্টা করুন।');
+            }
+        }
+
+        function copyToClipboard(elementId) {
+            const input = document.getElementById(elementId);
+            input.select();
+            document.execCommand('copy');
+            showModal('কপি করা হয়েছে!', 'রেফারেল লিংকটি সফলভাবে কপি করা হয়েছে।');
+        }
+
+        function showModal(title, message, isLoading = false) {
+            if(modalActive) return;
+            modalActive = true;
+            const modalContainer = document.getElementById('modal-container');
+            const modalTitle = document.getElementById('modal-title');
+            const modalMessage = document.getElementById('modal-message');
+            const modalSpinner = document.getElementById('modal-spinner');
+            const modalCloseButton = document.getElementById('modal-close-button');
+
+            modalTitle.innerText = title;
+            modalMessage.innerText = message;
+            
+            if (isLoading) {
+                modalSpinner.classList.remove('hidden');
+                modalCloseButton.classList.add('hidden');
+            } else {
+                modalSpinner.classList.add('hidden');
+                modalCloseButton.classList.remove('hidden');
+            }
+
+            modalContainer.classList.remove('hidden');
+        }
+
+        function hideModal() {
+            const modalContainer = document.getElementById('modal-container');
+            modalContainer.classList.add('hidden');
+            modalActive = false;
+        }
+
+        window.changeScreen = changeScreen;
+        window.claimSignupBonus = claimSignupBonus;
+        window.viewAd = viewAd;
+        window.addWalletAddress = addWalletAddress;
+        window.deleteWallet = deleteWallet;
+        window.requestWithdrawal = requestWithdrawal;
+        window.transferReferralBalance = transferReferralBalance;
+        window.copyToClipboard = copyToClipboard;
+        window.hideModal = hideModal;
+        window.openWithdrawalScreen = openWithdrawalScreen;
+        window.goBackToWallet = goBackToWallet;
+        window.openAddWalletModal = openAddWalletModal;
+        
+        window.onload = function() {
+            if (window.Telegram?.WebApp?.colorScheme === 'dark') {
+                document.documentElement.classList.add('dark');
+            }
+            renderUI();
+        }
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+            color: #1f2937;
+        }
+        .dark body {
+            background-color: #111827;
+            color: #f3f4f6;
+        }
+        .dark .bg-gray-100 {
+            background-color: #1f2937;
+        }
+        .dark .border-gray-200 {
+            border-color: #374151;
+        }
+        .dark .bg-white {
+            background-color: #374151;
+        }
+        .dark .text-gray-800 {
+            color: #f3f4f6;
+        }
+        .dark .text-gray-600 {
+            color: #d1d5db;
+        }
+        .dark .border-gray-300 {
+            border-color: #4b5563;
+        }
+        .dark input, .dark select {
+            background-color: #1f2937;
+            color: #f3f4f6;
+        }
+        .dark .modal-content {
+            background-color: #1f2937;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 dark:bg-gray-900 min-h-screen flex flex-col p-4">
+
+    <!-- Header & Nav -->
+    <header class="bg-white dark:bg-gray-800 rounded-2xl shadow-lg p-4 mb-4">
+        <nav class="flex justify-between items-center">
+            <button onclick="window.location.reload()" class="flex items-center space-x-2 p-2 rounded-full text-gray-800 dark:text-gray-200 transform transition duration-200 hover:scale-110">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m3.94 2.5a5 5 0 117.07-7.07m0 0a5 5 0 117.07 7.07m-7.07-7.07L16 6" />
+                </svg>
+            </button>
+            <h1 class="flex-grow text-center text-xl sm:text-2xl font-extrabold text-gray-800 dark:text-gray-200">
+                আমাদের সাথে যুক্ত হওয়ার জন্য আপনাকে ধন্যবাদ
+            </h1>
+        </nav>
+    </header>
+
+    <!-- Main Content Area -->
+    <main id="main-content" class="flex-grow flex flex-col justify-center"></main>
+
+    <!-- User ID Display -->
+    <div id="user-id-container" class="bg-gray-200 dark:bg-gray-700 p-2 rounded-xl text-center mt-4"></div>
+
+    <!-- Bottom Navigation -->
+    <nav class="fixed bottom-0 left-0 right-0 z-50 bg-white dark:bg-gray-800 rounded-t-2xl shadow-2xl p-4">
+        <div class="flex justify-around items-center">
+            <button onclick="changeScreen('dashboard')" class="flex flex-col items-center text-gray-600 dark:text-gray-400 font-semibold text-sm transform transition duration-200 hover:scale-110">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2-2m0 0l-7-7-7 7m12 11V6a1 1 0 00-1-1H6a1 1 0 00-1 1v14" />
+                </svg>
+                <span class="mt-1">ড্যাশবোর্ড</span>
+            </button>
+            <button onclick="changeScreen('wallet')" class="flex flex-col items-center text-gray-600 dark:text-gray-400 font-semibold text-sm transform transition duration-200 hover:scale-110">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8V5m0 20v-3.5a2.5 2.5 0 012.5-2.5h1.5a2.5 2.5 0 012.5 2.5V20M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8V5m0 20v-3.5a2.5 2.5 0 012.5-2.5h1.5a2.5 2.5 0 012.5 2.5V20" />
+                </svg>
+                <span class="mt-1">ওয়ালেট</span>
+            </button>
+            <button onclick="changeScreen('referral')" class="flex flex-col items-center text-gray-600 dark:text-gray-400 font-semibold text-sm transform transition duration-200 hover:scale-110">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-8 w-8" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M18 9v3m0 0v3m0-3h3m-3 0h-3m-6 3a4 4 0 11-8 0 4 4 0 018 0zm-8 0a4 4 0 100 8m0-4a4 4 0 100 8m0-4zm15.586-1.586a2 2 0 102.828 2.828L14 17.05L7.05 10l-1.414 1.414L14 19.828 21.586 12.242z" />
+                </svg>
+                <span class="mt-1">রেফারেল</span>
+            </button>
+        </div>
+    </nav>
+    
+    <!-- Custom Modal for Alerts -->
+    <div id="modal-container" class="hidden fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black bg-opacity-50">
+        <div class="bg-white dark:bg-gray-800 p-6 rounded-2xl shadow-xl max-w-sm w-full relative modal-content transform transition-all scale-95 opacity-0 duration-300">
+            <h3 id="modal-title" class="text-xl font-bold text-center mb-4"></h3>
+            <p id="modal-message" class="text-gray-600 dark:text-gray-400 text-center mb-6"></p>
+            <div id="modal-spinner" class="hidden flex justify-center items-center">
+                <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900 dark:border-gray-100"></div>
+            </div>
+            <div class="flex justify-center">
+                <button id="modal-close-button" onclick="hideModal()" class="hidden bg-indigo-600 text-white font-bold py-2 px-6 rounded-xl shadow-md transform transition duration-200 hover:scale-105 hover:bg-indigo-700">বন্ধ করুন</button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
